@@ -1,0 +1,424 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+# =====================================================
+# 1. TRAFFIC SIMULATION PARAMETERS
+# =====================================================
+
+DIRECTIONS = ["North", "South", "East", "West"]
+
+NUM_DIRECTIONS = 4
+SIMULATION_TIME = 3600
+CYCLE_TIME = 120
+
+MIN_GREEN = 10
+MAX_GREEN = 60
+
+# Vehicle arrival rates (vehicles per second)
+arrival_rates = np.array([
+    0.18,  # North
+    0.15,  # South
+    0.22,  # East
+    0.12   # West
+])
+
+# Maximum vehicle discharge rate per second
+SERVICE_RATE = 0.5
+
+np.random.seed(42)
+
+traffic_arrivals = np.random.poisson(
+    arrival_rates,
+    size=(SIMULATION_TIME, NUM_DIRECTIONS)
+)
+
+
+# =====================================================
+# 2. CONVERT WOLF POSITION INTO SIGNAL TIMINGS
+# =====================================================
+
+def get_signal_timings(position):
+
+    remaining_time = CYCLE_TIME - (
+        NUM_DIRECTIONS * MIN_GREEN
+    )
+
+    weights = position / np.sum(position)
+
+    allocation = np.zeros(NUM_DIRECTIONS)
+
+    active = np.ones(NUM_DIRECTIONS, dtype=bool)
+
+    while remaining_time > 1e-9 and np.any(active):
+
+        shares = (
+            remaining_time * weights[active]
+            / np.sum(weights[active])
+        )
+
+        capacity = (
+            MAX_GREEN - MIN_GREEN - allocation[active]
+        )
+
+        addition = np.minimum(shares, capacity)
+
+        allocation[active] += addition
+
+        remaining_time -= np.sum(addition)
+
+        active = allocation < (MAX_GREEN - MIN_GREEN)
+
+    return MIN_GREEN + allocation
+
+
+# =====================================================
+# 3. TRAFFIC SIMULATION AND FITNESS FUNCTION
+# =====================================================
+
+def simulate_traffic(position):
+
+    green_times = get_signal_timings(position)
+
+    queues = np.zeros(NUM_DIRECTIONS)
+
+    total_waiting_time = 0
+    total_vehicles = 0
+
+    for t in range(SIMULATION_TIME):
+
+        # Add arriving vehicles
+        queues += traffic_arrivals[t]
+
+        total_vehicles += np.sum(traffic_arrivals[t])
+
+        # Determine active signal
+        cycle_position = t % CYCLE_TIME
+
+        cumulative_time = 0
+        active_direction = 0
+
+        for i in range(NUM_DIRECTIONS):
+
+            cumulative_time += green_times[i]
+
+            if cycle_position < cumulative_time:
+                active_direction = i
+                break
+
+        # Discharge vehicles
+        discharged = min(
+            queues[active_direction],
+            SERVICE_RATE
+        )
+
+        queues[active_direction] -= discharged
+
+        # Calculate total queue length
+        total_waiting_time += np.sum(queues)
+
+    average_waiting_time = (
+        total_waiting_time / max(total_vehicles, 1)
+    )
+
+    average_queue_length = (
+        total_waiting_time / SIMULATION_TIME
+    )
+
+    fitness = average_waiting_time
+
+    return (
+        fitness,
+        average_waiting_time,
+        average_queue_length,
+        green_times
+    )
+
+
+# =====================================================
+# 4. GREY WOLF OPTIMIZER
+# =====================================================
+
+def GWO(num_wolves=30, max_iterations=50):
+
+    dimensions = NUM_DIRECTIONS
+
+    lower_bound = 0.1
+    upper_bound = 1.0
+
+    # Initialize wolf population
+    wolves = np.random.uniform(
+        lower_bound,
+        upper_bound,
+        (num_wolves, dimensions)
+    )
+
+    convergence_curve = []
+
+    alpha_position = np.zeros(dimensions)
+    beta_position = np.zeros(dimensions)
+    delta_position = np.zeros(dimensions)
+
+    alpha_score = float("inf")
+    beta_score = float("inf")
+    delta_score = float("inf")
+
+    # Main optimization loop
+    for iteration in range(max_iterations):
+
+        # Evaluate each wolf
+        for i in range(num_wolves):
+
+            fitness = simulate_traffic(wolves[i])[0]
+
+            # Update Alpha, Beta and Delta wolves
+            if fitness < alpha_score:
+
+                delta_score = beta_score
+                delta_position = beta_position.copy()
+
+                beta_score = alpha_score
+                beta_position = alpha_position.copy()
+
+                alpha_score = fitness
+                alpha_position = wolves[i].copy()
+
+            elif fitness < beta_score:
+
+                delta_score = beta_score
+                delta_position = beta_position.copy()
+
+                beta_score = fitness
+                beta_position = wolves[i].copy()
+
+            elif fitness < delta_score:
+
+                delta_score = fitness
+                delta_position = wolves[i].copy()
+
+        # Decrease control parameter
+        a = 2 - iteration * (2 / max_iterations)
+
+        # Update wolf positions
+        for i in range(num_wolves):
+
+            for j in range(dimensions):
+
+                r1, r2 = np.random.rand(), np.random.rand()
+
+                A1 = 2 * a * r1 - a
+                C1 = 2 * r2
+
+                D_alpha = abs(
+                    C1 * alpha_position[j] - wolves[i, j]
+                )
+
+                X1 = alpha_position[j] - A1 * D_alpha
+
+                r1, r2 = np.random.rand(), np.random.rand()
+
+                A2 = 2 * a * r1 - a
+                C2 = 2 * r2
+
+                D_beta = abs(
+                    C2 * beta_position[j] - wolves[i, j]
+                )
+
+                X2 = beta_position[j] - A2 * D_beta
+
+                r1, r2 = np.random.rand(), np.random.rand()
+
+                A3 = 2 * a * r1 - a
+                C3 = 2 * r2
+
+                D_delta = abs(
+                    C3 * delta_position[j] - wolves[i, j]
+                )
+
+                X3 = delta_position[j] - A3 * D_delta
+
+                # Calculate new position
+                wolves[i, j] = (X1 + X2 + X3) / 3
+
+            wolves[i] = np.clip(
+                wolves[i],
+                lower_bound,
+                upper_bound
+            )
+
+        convergence_curve.append(alpha_score)
+
+        print(
+            f"Iteration {iteration + 1:02d} | "
+            f"Best Fitness = {alpha_score:.4f}"
+        )
+
+    return alpha_position, convergence_curve
+
+
+# =====================================================
+# 5. RUN GREY WOLF OPTIMIZATION
+# =====================================================
+
+print("\nStarting Grey Wolf Optimization...\n")
+
+best_position, convergence = GWO(
+    num_wolves=30,
+    max_iterations=50
+)
+
+# Evaluate optimized solution
+best_result = simulate_traffic(best_position)
+
+best_fitness = best_result[0]
+best_waiting_time = best_result[1]
+best_queue_length = best_result[2]
+optimal_green_times = best_result[3]
+
+
+# =====================================================
+# 6. BASELINE COMPARISON
+# =====================================================
+
+baseline_position = np.ones(NUM_DIRECTIONS)
+
+baseline_result = simulate_traffic(baseline_position)
+
+baseline_waiting = baseline_result[1]
+baseline_queue = baseline_result[2]
+
+improvement = (
+    (baseline_waiting - best_waiting_time)
+    / baseline_waiting
+) * 100
+
+
+# =====================================================
+# 7. DISPLAY OPTIMIZATION RESULTS
+# =====================================================
+
+print("\n========== OPTIMIZED TRAFFIC SIGNAL RESULTS ==========")
+
+for i in range(NUM_DIRECTIONS):
+
+    print(
+        f"{DIRECTIONS[i]} Green Time: "
+        f"{optimal_green_times[i]:.2f} seconds"
+    )
+
+print(
+    f"\nTotal Green Time: "
+    f"{np.sum(optimal_green_times):.2f} seconds"
+)
+
+print("\n========== PERFORMANCE COMPARISON ==========")
+
+print(
+    f"Baseline Average Waiting Time: "
+    f"{baseline_waiting:.2f} seconds"
+)
+
+print(
+    f"GWO Average Waiting Time: "
+    f"{best_waiting_time:.2f} seconds"
+)
+
+print(
+    f"Baseline Average Queue Length: "
+    f"{baseline_queue:.2f} vehicles"
+)
+
+print(
+    f"GWO Average Queue Length: "
+    f"{best_queue_length:.2f} vehicles"
+)
+
+print(
+    f"Waiting Time Improvement: "
+    f"{improvement:.2f}%"
+)
+
+
+# =====================================================
+# 8. GWO CONVERGENCE GRAPH
+# =====================================================
+
+plt.figure(figsize=(8, 5))
+
+plt.plot(
+    range(1, 51),
+    convergence,
+    color="blue",
+    linewidth=2,
+    marker="o",
+    markersize=3
+)
+
+plt.title("GWO Convergence Curve")
+plt.xlabel("Iteration")
+plt.ylabel("Best Average Waiting Time (seconds)")
+plt.grid(True)
+
+plt.tight_layout()
+plt.show()
+
+
+# =====================================================
+# 9. OPTIMIZED SIGNAL TIMING GRAPH
+# =====================================================
+
+plt.figure(figsize=(8, 5))
+
+plt.bar(
+    DIRECTIONS,
+    optimal_green_times,
+    color=["blue", "green", "orange", "red"]
+)
+
+plt.title("Optimized Traffic Signal Timings")
+plt.xlabel("Traffic Directions")
+plt.ylabel("Green Signal Time (seconds)")
+
+plt.tight_layout()
+plt.show()
+
+
+# =====================================================
+# 10. WAITING TIME COMPARISON GRAPH
+# =====================================================
+
+plt.figure(figsize=(8, 5))
+
+labels = ["Baseline", "GWO Optimized"]
+
+plt.bar(
+    labels,
+    [baseline_waiting, best_waiting_time],
+    color=["orange", "green"]
+)
+
+plt.title("Average Waiting Time Comparison")
+plt.ylabel("Waiting Time (seconds)")
+
+plt.tight_layout()
+plt.show()
+
+
+# =====================================================
+# 11. QUEUE LENGTH COMPARISON GRAPH
+# =====================================================
+
+plt.figure(figsize=(8, 5))
+
+plt.bar(
+    labels,
+    [baseline_queue, best_queue_length],
+    color=["orange", "green"]
+)
+
+plt.title("Average Queue Length Comparison")
+plt.ylabel("Average Queue Length (vehicles)")
+
+plt.tight_layout()
+plt.show()
+
+print("\nTraffic Signal Optimization Completed!")
